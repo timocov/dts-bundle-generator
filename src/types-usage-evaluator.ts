@@ -24,6 +24,7 @@ export interface TypesUsageEvaluatorOptions {
 export class TypesUsageEvaluator {
 	private readonly typeChecker: ts.TypeChecker;
 	private readonly options: TypesUsageEvaluatorOptions;
+	private unresolvedExport: ts.Symbol | undefined;
 	private readonly nodesParentsMap: Map<ts.Symbol, Set<ts.Symbol>> = new Map();
 
 	private nodesChildrenMap: Map<ts.Symbol, Set<ts.Symbol>> | undefined;
@@ -34,6 +35,10 @@ export class TypesUsageEvaluator {
 		this.typeChecker = typeChecker;
 		this.options = options;
 		this.computeUsages(files);
+	}
+
+	public dependsOnUnresolvedExport(symbol: ts.Symbol): boolean {
+		return this.unresolvedExport !== undefined && this.isSymbolUsedBySymbol(this.unresolvedExport, symbol);
 	}
 
 	public isSymbolUsedBySymbol(symbol: ts.Symbol, by: ts.Symbol): boolean {
@@ -197,14 +202,13 @@ export class TypesUsageEvaluator {
 		if (ts.isExportDeclaration(node) && node.exportClause !== undefined && ts.isNamedExports(node.exportClause)) {
 			for (const exportElement of node.exportClause.elements) {
 				const exportElementSymbol = getImportExportReferencedSymbol(exportElement, this.typeChecker);
-
-				// i.e. `import * as NS from './local-module'`
-				const namespaceImportForElement = getDeclarationsForSymbol(exportElementSymbol).find(ts.isNamespaceImport);
-				if (namespaceImportForElement !== undefined) {
-					// the namespaced import itself doesn't add a "usage", but re-export of that imported namespace does
-					// so here we're handling the case where previously imported namespace import has been re-exported from a module
-					this.addUsagesForNamespacedModule(namespaceImportForElement, namespaceImportForElement.parent.parent.moduleSpecifier as ts.StringLiteral);
+				if (this.typeChecker.isUnknownSymbol(exportElementSymbol)) {
+					// The checker uses one unknown symbol for unresolved targets. Defer the
+					// error until we know whether an entry point depends on it.
+					this.unresolvedExport = exportElementSymbol;
 				}
+
+				this.addUsagesForReExportedNamespace(exportElementSymbol);
 
 				// "link" referenced symbol with its import
 				const exportElementOwnSymbol = this.getNodeOwnSymbol(exportElement.name);
@@ -213,9 +217,24 @@ export class TypesUsageEvaluator {
 			}
 		}
 
+		// `export default ns` and `export = ns` expose the imported namespace too.
+		if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) {
+			const symbol = this.typeChecker.getSymbolAtLocation(node.expression);
+			if (symbol !== undefined) {
+				this.addUsagesForReExportedNamespace(symbol);
+			}
+		}
+
 		// `export =`
 		if (ts.isExportAssignment(node) && node.isExportEquals) {
 			this.addUsagesForExportAssignment(node);
+		}
+	}
+
+	private addUsagesForReExportedNamespace(symbol: ts.Symbol): void {
+		const namespaceImport = getDeclarationsForSymbol(symbol).find(ts.isNamespaceImport);
+		if (namespaceImport !== undefined) {
+			this.addUsagesForNamespacedModule(namespaceImport, namespaceImport.parent.parent.moduleSpecifier as ts.StringLiteral);
 		}
 	}
 

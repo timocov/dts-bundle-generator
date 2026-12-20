@@ -98,7 +98,7 @@ export function splitTransientSymbol(symbol: ts.Symbol, typeChecker: ts.TypeChec
 	// it's kind of aliased symbol, but just merged
 	// but it's hard to refractor everything to use array of symbols instead of just symbol
 	// so let's fix it for some places
-	if ((symbol.flags & ts.SymbolFlags.Transient) === 0) {
+	if ((symbol.flags & ts.SymbolFlags.Transient) === 0 || typeChecker.isUnknownSymbol(symbol)) {
 		return new Set([symbol]);
 	}
 
@@ -693,12 +693,14 @@ export function getImportModuleName(imp: ts.ImportEqualsDeclaration | ts.ImportD
  * For example, for given `export { Value }` it returns a declaration of `Value` whatever it is (import statement, interface declaration, etc).
  */
 export function getImportExportReferencedSymbol(importExportSpecifier: ts.ExportSpecifier | ts.ImportSpecifier, typeChecker: ts.TypeChecker): ts.Symbol {
-	return importExportSpecifier.propertyName !== undefined
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-		? typeChecker.getSymbolAtLocation(importExportSpecifier.propertyName)!
-		// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-		: typeChecker.getImmediateAliasedSymbol(typeChecker.getSymbolAtLocation(importExportSpecifier.name)!)!
-	;
+	const alias = getNodeOwnSymbol(importExportSpecifier.name, typeChecker);
+	const referenced = importExportSpecifier.propertyName !== undefined
+		? typeChecker.getSymbolAtLocation(importExportSpecifier.propertyName)
+		: typeChecker.getImmediateAliasedSymbol(alias);
+
+	// A declaration file can suppress a missing export. In that case TypeScript
+	// has no immediate target, but still provides its unknown symbol via getAliasedSymbol.
+	return referenced ?? typeChecker.getAliasedSymbol(alias);
 }
 
 export function getSymbolExportStarDeclarations(symbol: ts.Symbol): ts.ExportDeclaration[] {
