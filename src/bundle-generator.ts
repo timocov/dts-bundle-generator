@@ -193,6 +193,10 @@ export function generateDtsBundle(entries: readonly EntryPointConfig[], options:
 		};
 
 		const rootFileExports = getExportsForSourceFile(typeChecker, rootSourceFileSymbol);
+		const unresolved = rootFileExports.find((exp: SourceFileExport) => typesUsageEvaluator.dependsOnUnresolvedExport(exp.symbol));
+		if (unresolved !== undefined) {
+			throw new Error(`Cannot resolve export "${unresolved.exportedName || 'export ='}" in ${entryConfig.filePath}`);
+		}
 		const rootFileExportSymbols = rootFileExports.map((exp: SourceFileExport) => exp.symbol);
 
 		interface CollectingResult extends Omit<OutputInputData, 'statements'> {
