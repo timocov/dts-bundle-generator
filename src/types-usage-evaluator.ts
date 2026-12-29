@@ -9,13 +9,15 @@ import {
 	getSymbolExportStarDeclarations,
 	isDeclareModule,
 	isNodeNamedDeclaration,
+	isUnresolvedModuleSpecifier,
+	isUnresolvedNamespaceMember,
 	splitTransientSymbol,
 } from './helpers/typescript.ts';
 import { warnLog } from './logger.ts';
 
 export interface TypesUsageEvaluatorOptions {
 	/**
-	 * If enabled, identifiers in `import()` types whose module cannot be resolved are skipped with a warning (and kept as is in the output).
+	 * If enabled, identifiers in `import()` types and namespace imports/exports whose module cannot be resolved are skipped with a warning (and kept in the output).
 	 * Otherwise generation fails.
 	 */
 	allowUnresolvedImportTypes?: boolean;
@@ -24,6 +26,7 @@ export interface TypesUsageEvaluatorOptions {
 export class TypesUsageEvaluator {
 	private readonly typeChecker: ts.TypeChecker;
 	private readonly options: TypesUsageEvaluatorOptions;
+	private readonly reportedUnresolvedNamespaces: Set<ts.Node> = new Set();
 	private readonly nodesParentsMap: Map<ts.Symbol, Set<ts.Symbol>> = new Map();
 
 	private nodesChildrenMap: Map<ts.Symbol, Set<ts.Symbol>> | undefined;
@@ -34,6 +37,10 @@ export class TypesUsageEvaluator {
 		this.typeChecker = typeChecker;
 		this.options = options;
 		this.computeUsages(files);
+	}
+
+	public hasUnresolvedNamespaces(): boolean {
+		return this.reportedUnresolvedNamespaces.size !== 0;
 	}
 
 	public isSymbolUsedBySymbol(symbol: ts.Symbol, by: ts.Symbol): boolean {
@@ -252,6 +259,15 @@ export class TypesUsageEvaluator {
 		// i.e. namespaceSymbol would become referencedModuleSymbol so it would be no-op
 		// but we want to add this module's usage to the map
 		const namespaceSymbol = this.getNodeOwnSymbol(namespaceNode.name);
+
+		if (isUnresolvedModuleSpecifier(moduleSpecifier, this.typeChecker)) {
+			this.handleUnresolvedNamespace(namespaceNode, moduleSpecifier);
+
+			// there is nothing to link with the namespace but its symbol has to be known to track its usage
+			this.addUsages(namespaceSymbol, namespaceSymbol);
+			return;
+		}
+
 		const referencedSourceFileSymbol = this.getSymbol(moduleSpecifier);
 		this.addUsages(referencedSourceFileSymbol, namespaceSymbol);
 
@@ -316,14 +332,7 @@ export class TypesUsageEvaluator {
 		this.computeUsagesRecursively(child, parentSymbol);
 
 		if (ts.isIdentifier(child) || child.kind === ts.SyntaxKind.DefaultKeyword) {
-			// identifiers in labelled tuples don't have symbols for their labels
-			// so let's just skip them from collecting
-			if (ts.isNamedTupleMember(child.parent) && child.parent.name === child) {
-				return;
-			}
-
-			// `{ propertyName: name }` - in this case we don't need to handle `propertyName` as it has no symbol
-			if (ts.isBindingElement(child.parent) && child.parent.propertyName === child) {
+			if (this.isNodeWithoutSymbol(child)) {
 				return;
 			}
 
@@ -345,6 +354,23 @@ export class TypesUsageEvaluator {
 		}
 	}
 
+	private isNodeWithoutSymbol(node: ts.Node): boolean {
+		// identifiers in labelled tuples don't have symbols for their labels
+		// so let's just skip them from collecting
+		if (ts.isNamedTupleMember(node.parent) && node.parent.name === node) {
+			return true;
+		}
+
+		// `{ propertyName: name }` - in this case we don't need to handle `propertyName` as it has no symbol
+		if (ts.isBindingElement(node.parent) && node.parent.propertyName === node) {
+			return true;
+		}
+
+		// members of an unresolved namespace might not have symbols (e.g. `Name` in `typeof ns.Name`)
+		// the usage of the namespace itself is tracked by its own identifier so there is nothing else to track
+		return Boolean(this.options.allowUnresolvedImportTypes) && ts.isIdentifier(node) && isUnresolvedNamespaceMember(node, this.typeChecker);
+	}
+
 	/**
 	 * Checks whether an `import()` type with a qualifier (e.g. `import('module').A.B`) refers to a module that cannot be resolved.
 	 * Some libraries intentionally probe for optional modules in their declarations (usually with `// @ts-ignore`),
@@ -364,14 +390,32 @@ export class TypesUsageEvaluator {
 		}
 
 		const moduleName = importType.argument.literal.text;
-		const location = `"${importType.getText()}" from "${importType.getSourceFile().fileName}"`;
-		if (!this.options.allowUnresolvedImportTypes) {
-			throw new Error(`Cannot resolve module "${moduleName}" in the import type ${location}.
-If this is expected (e.g. a library checks for optional modules in its typings), enable the "--allow-unresolved-import-types" option ('compilationOptions.allowUnresolvedImportTypes' in the config) to keep such types as they are.`);
+		const location = `the import type "${importType.getText()}" from "${importType.getSourceFile().fileName}"`;
+		this.checkUnresolvedModuleAllowed(moduleName, location);
+
+		warnLog(`Skipping ${location}: cannot resolve module "${moduleName}". The type is kept as is.`);
+		return true;
+	}
+
+	private handleUnresolvedNamespace(namespaceNode: ts.NamespaceImport | ts.NamespaceExport, moduleSpecifier: ts.StringLiteral): void {
+		// a namespace is handled for each of its usages but it is enough to report it once
+		if (this.reportedUnresolvedNamespaces.has(namespaceNode)) {
+			return;
 		}
 
-		warnLog(`Skipping the import type ${location}: cannot resolve module "${moduleName}". The type is kept as is.`);
-		return true;
+		this.reportedUnresolvedNamespaces.add(namespaceNode);
+
+		const location = `"${moduleSpecifier.parent.getText()}" from "${namespaceNode.getSourceFile().fileName}"`;
+		this.checkUnresolvedModuleAllowed(moduleSpecifier.text, location);
+
+		warnLog(`Skipping ${location}: cannot resolve module "${moduleSpecifier.text}". The namespace is kept if it is used in the output.`);
+	}
+
+	private checkUnresolvedModuleAllowed(moduleName: string, location: string): void {
+		if (!this.options.allowUnresolvedImportTypes) {
+			throw new Error(`Cannot resolve module "${moduleName}" in ${location}.
+If this is expected (e.g. a library checks for optional modules in its typings), enable the "--allow-unresolved-import-types" option ('compilationOptions.allowUnresolvedImportTypes' in the config) to keep such types as they are.`);
+		}
 	}
 
 	private addUsages(childSymbol: ts.Symbol, parentSymbol: ts.Symbol): void {

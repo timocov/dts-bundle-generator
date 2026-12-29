@@ -14,6 +14,7 @@ import {
 export interface ModuleImportsSet {
 	defaultImports: Set<string>;
 	nsImport: string | null;
+	unresolvedNsImports: Set<string>;
 	namedImports: Map<string, string>;
 	requireImports: Set<string>;
 	reExports: Map<string, string>;
@@ -351,6 +352,9 @@ function generateImports(libraryName: string, imports: ModuleImportsSet): string
 	if (imports.nsImport !== null) {
 		result.push(`import * as ${imports.nsImport} ${fromEnding}`);
 	}
+
+	// the error has to be suppressed for consumers which don't have the module as well
+	Array.from(imports.unresolvedNsImports).sort().forEach((importName: string) => result.push(`// @ts-ignore\nimport * as ${importName} ${fromEnding}`));
 
 	Array.from(imports.requireImports).sort().forEach((importName: string) => result.push(`import ${importName} = require('${libraryName}');`));
 	Array.from(imports.defaultImports).sort().forEach((importName: string) => result.push(`import ${importName} ${fromEnding}`));
