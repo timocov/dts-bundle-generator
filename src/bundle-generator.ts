@@ -20,10 +20,14 @@ import {
 	getRootSourceFile,
 	getSymbolExportStarDeclarations,
 	hasNodeModifier,
+	getNestedAliases,
+	hasUntrackableUnresolvedBindings,
 	isAmbientModule,
 	isDeclareGlobalStatement,
 	isDeclareModule,
 	isNodeNamedDeclaration,
+	isUnresolvedModuleSpecifier,
+	isUnresolvedNamespaceSymbol,
 	type SourceFileExport,
 	splitTransientSymbol,
 } from './helpers/typescript.ts';
@@ -62,7 +66,11 @@ export interface CompilationOptions {
 
 	/**
 	 * If enabled, `import()` types whose module cannot be resolved (e.g. `import('optional-module').Type`)
-	 * are kept as is in the output and a warning is printed. This is useful for libraries that intentionally check for optional modules in their typings.
+	 * are kept as is in the output and a warning is printed.
+	 * Namespace imports and exports of such modules (e.g. `import * as ns from 'optional-module'`) are allowed as well and added to the output if they are used,
+	 * but generation fails if they are mixed with other imports or exports of unresolved modules (e.g. `import Default, { Named } from 'optional-module'`)
+	 * or if a used namespace has a relative module path (e.g. `import * as ns from './optional-module'`) in inlined files.
+	 * This is useful for libraries that intentionally check for optional modules in their typings.
 	 * By default (when disabled) generation fails in such case.
 	 *
 	 * @default false
@@ -293,6 +301,11 @@ export function generateDtsBundle(entries: readonly EntryPointConfig[], options:
 			// eslint-disable-next-line complexity
 			function updateResultImpl(statementsToProcess: readonly ts.Statement[]): void {
 				for (const statement of statementsToProcess) {
+					if (currentModule.type === ModuleType.ShouldBeInlined) {
+						checkUnresolvedBindings(statement);
+						addUnresolvedNamespaceImport(statement);
+					}
+
 					// we should skip import statements
 					if (statement.kind === ts.SyntaxKind.ImportDeclaration || statement.kind === ts.SyntaxKind.ImportEqualsDeclaration) {
 						continue;
@@ -385,7 +398,9 @@ export function generateDtsBundle(entries: readonly EntryPointConfig[], options:
 		}
 
 		function isReferencedModuleImportable(statement: ts.ExportDeclaration | ts.ImportDeclaration): boolean {
-			return getReferencedModuleInfo(statement, criteria, typeChecker)?.type === ModuleType.ShouldBeImported;
+			// an unresolved module cannot be inlined so it can only be imported
+			return isUnresolvedModuleSpecifier(statement.moduleSpecifier, typeChecker)
+				|| getReferencedModuleInfo(statement, criteria, typeChecker)?.type === ModuleType.ShouldBeImported;
 		}
 
 		function handleExportDeclarationFromRootModule(exportDeclaration: ts.ExportDeclaration): void {
@@ -685,6 +700,7 @@ export function generateDtsBundle(entries: readonly EntryPointConfig[], options:
 					defaultImports: new Set(),
 					namedImports: new Map(),
 					nsImport: null,
+					unresolvedNsImports: new Set(),
 					requireImports: new Set(),
 					reExports: new Map(),
 				};
@@ -711,8 +727,147 @@ export function generateDtsBundle(entries: readonly EntryPointConfig[], options:
 		}
 
 		function addNsImport(importItem: ModuleImportsSet, preferredLocalName: ts.Identifier): void {
+			if (isUnresolvedNamespaceSymbol(getNodeOwnSymbol(preferredLocalName, typeChecker), typeChecker)) {
+				// every namespace of an unresolved module has its own symbol so all of them should be added
+				importItem.unresolvedNsImports.add(collisionsResolver.addTopLevelIdentifier(preferredLocalName));
+				return;
+			}
+
 			if (importItem.nsImport === null) {
 				importItem.nsImport = collisionsResolver.addTopLevelIdentifier(preferredLocalName);
+			}
+		}
+
+		/**
+		 * The compiler doesn't provide symbols for anything but namespaces of unresolved modules, so it is impossible to track usages of other bindings
+		 * (e.g. `import Default, { Named } from 'unresolved-module'`) and they would be silently lost in the output.
+		 * Unresolved namespaces are never allowed without the option, so here we need to make sure that allowing them doesn't lead to an invalid output.
+		 */
+		function checkUnresolvedBindings(statement: ts.Statement): void {
+			if (typesUsageEvaluator.hasUnresolvedNamespaces() && hasUntrackableUnresolvedBindings(statement, typeChecker)) {
+				throw new Error(`Cannot resolve "${statement.getText()}" from "${statement.getSourceFile().fileName}".
+If unresolved namespaces are used, only namespace imports and exports of unresolved modules (e.g. \`import * as ns from 'module'\`) can be kept in the output.`);
+			}
+		}
+
+		function resolveIdentifierName(identifier: ts.Identifier | ts.QualifiedName | ts.PropertyAccessEntityNameExpression): string | null {
+			if (ts.isPropertyAccessOrQualifiedName(identifier)) {
+				return collisionsResolver.resolveReferencedQualifiedName(identifier);
+			} else {
+				return collisionsResolver.resolveReferencedIdentifier(identifier);
+			}
+		}
+
+		/**
+		 * An identifier is printed with a name of the symbol it is resolved to, so an alias declared in a namespace might lose its own name
+		 * (e.g. `namespace N { export import Q = ns; }` would be printed as `namespace N { export import ns = ns; }`).
+		 * It isn't supported yet, so here we need to make sure that allowing unresolved namespaces doesn't lead to such output.
+		 */
+		function checkNestedAliases(statement: ts.Statement): void {
+			for (const alias of getNestedAliases(statement)) {
+				const aliasName = alias.name.text;
+				const printedName = ts.isIdentifier(alias.name) ? resolveIdentifierName(alias.name) ?? aliasName : aliasName;
+				const isCircular = ts.isImportEqualsDeclaration(alias)
+					&& !ts.isExternalModuleReference(alias.moduleReference)
+					&& resolveIdentifierName(alias.moduleReference) === printedName;
+
+				if (printedName !== aliasName || isCircular) {
+					throw new Error(`Cannot keep the alias "${aliasName}" declared by "${alias.getText()}" in a namespace from "${alias.getSourceFile().fileName}".
+If unresolved namespaces are used, aliases in namespaces are supported only if they can be added to the output with the same name.`);
+				}
+			}
+		}
+
+		/**
+		 * An unresolved namespace declared in an imported module might be available in inlined modules via an alias that isn't added to the output
+		 * (e.g. `import Q = importedModule.ns`), so all usages of that alias would refer to a non-existing name.
+		 */
+		function checkUnresolvedNamespaceReferences(node: ts.Node): void {
+			if (ts.isIdentifier(node)) {
+				const symbol = ts.isExportSpecifier(node.parent) ? typeChecker.getExportSpecifierLocalTargetSymbol(node.parent) : typeChecker.getSymbolAtLocation(node);
+				if (
+					symbol !== undefined
+					&& isUnresolvedNamespaceSymbol(getActualSymbol(symbol, typeChecker), typeChecker)
+					&& getDeclarationsForSymbol(symbol).some((declaration: ts.Declaration) => ts.isSourceFile(getClosestModuleLikeNode(declaration)))
+					&& resolveIdentifierName(node) === null
+				) {
+					throwUnavailableNamespaceError(node);
+				}
+
+				return;
+			}
+
+			ts.forEachChild(node, (child: ts.Node) => {
+				// only the leftmost identifier refers to a name from the scope, others are members of what it is resolved to
+				const isMember = ts.isQualifiedName(node) && child === node.right
+					|| ts.isPropertyAccessExpression(node) && child === node.name
+					|| ts.isImportTypeNode(node) && child === node.qualifier;
+
+				if (!isMember && child.kind !== ts.SyntaxKind.JSDoc) {
+					checkUnresolvedNamespaceReferences(child);
+				}
+			});
+		}
+
+		function throwUnavailableNamespaceError(node: ts.Node): never {
+			throw new Error(`Cannot find a name for the unresolved namespace referenced by "${node.getText()}" from "${node.getSourceFile().fileName}".
+Unresolved namespaces from imported modules can be used only via named or namespace imports (e.g. \`import { ns } from 'module'\`).`);
+		}
+
+		function checkAliases(): void {
+			if (!typesUsageEvaluator.hasUnresolvedNamespaces()) {
+				return;
+			}
+
+			for (const statement of collectionResult.statements) {
+				checkNestedAliases(statement);
+				checkUnresolvedNamespaceReferences(statement);
+			}
+
+			for (const { symbol, originalSymbol, exportedName } of rootFileExports) {
+				if (!isUnresolvedNamespaceSymbol(symbol, typeChecker) || collisionsResolver.namesForSymbol(symbol).size !== 0) {
+					continue;
+				}
+
+				// a re-export of a name provided by `export * from 'module'` of an imported module doesn't need a local name
+				if (Array.from(collectionResult.imports.values()).some((importItem: ModuleImportsSet) => importItem.reExports.has(exportedName))) {
+					continue;
+				}
+
+				// `export * from 'module'` of an imported module is kept as is
+				const localExport = getDeclarationsForSymbol(originalSymbol).find((declaration: ts.Declaration) => {
+					return getModuleLikeModuleInfo(getClosestSourceFileLikeNode(declaration), criteria, typeChecker).type === ModuleType.ShouldBeInlined;
+				});
+
+				if (localExport !== undefined) {
+					throwUnavailableNamespaceError(localExport);
+				}
+			}
+		}
+
+		/**
+		 * An unresolved module doesn't have a source file so its namespaces cannot be found while processing its statements.
+		 */
+		function addUnresolvedNamespaceImport(statement: ts.Statement): void {
+			if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) {
+				return;
+			}
+
+			const namespaceNode = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : statement.exportClause;
+			if (namespaceNode === undefined || !ts.isNamespaceImport(namespaceNode) && !ts.isNamespaceExport(namespaceNode)) {
+				return;
+			}
+
+			if (isUnresolvedModuleSpecifier(statement.moduleSpecifier, typeChecker) && isNodeUsed(namespaceNode)) {
+				const moduleName = (statement.moduleSpecifier as ts.StringLiteral).text;
+
+				// the output might be located in another directory so there the same path might refer to an unrelated module
+				if (/^\.\.?([\\/]|$)/.test(moduleName)) {
+					throw new Error(`Cannot keep the unresolved namespace declared by "${statement.getText()}" from "${statement.getSourceFile().fileName}".
+The module "${moduleName}" has a relative path that might refer to another module from the output.`);
+				}
+
+				addNsImport(getImportItem(moduleName), getModuleExportNameIdentifier(namespaceNode.name));
 			}
 		}
 
@@ -1000,7 +1155,7 @@ export function generateDtsBundle(entries: readonly EntryPointConfig[], options:
 					typeChecker
 				).type === ModuleType.ShouldBeInlined
 			);
-			if (shouldSymbolBeInlined) {
+			if (shouldSymbolBeInlined && !isUnresolvedNamespaceSymbol(nodeSymbol, typeChecker)) {
 				return false;
 			}
 
@@ -1347,16 +1502,12 @@ export function generateDtsBundle(entries: readonly EntryPointConfig[], options:
 			});
 		}
 
+		checkAliases();
+
 		const output = generateOutput(
 			{
 				...collectionResult,
-				resolveIdentifierName: (identifier: ts.Identifier | ts.QualifiedName | ts.PropertyAccessEntityNameExpression): string | null => {
-					if (ts.isPropertyAccessOrQualifiedName(identifier)) {
-						return collisionsResolver.resolveReferencedQualifiedName(identifier);
-					} else {
-						return collisionsResolver.resolveReferencedIdentifier(identifier);
-					}
-				},
+				resolveIdentifierName,
 				// eslint-disable-next-line complexity
 				getStatementSettings: (statement: ts.Statement): StatementSettings => {
 					if (isAmbientModule(statement) || ts.isExportDeclaration(statement)) {

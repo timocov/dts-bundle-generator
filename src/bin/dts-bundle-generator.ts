@@ -148,7 +148,7 @@ function parseArgs(): ParsedArgs {
 		)
 		.option(
 			'--allow-unresolved-import-types',
-			'Keeps `import()` types whose module cannot be resolved as is (and prints a warning) instead of failing. Useful for libraries that intentionally check for optional modules in their typings',
+			'Keeps `import()` types and used namespace imports/exports whose module cannot be resolved (and prints a warning) instead of failing. Used namespaces with relative module paths still fail in inlined files. Useful for libraries that intentionally check for optional modules in their typings',
 			false
 		)
 		.option(

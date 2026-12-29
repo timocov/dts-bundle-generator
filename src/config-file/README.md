@@ -27,6 +27,11 @@ Note that the config file is loaded synchronously, so ES module configs cannot u
         /**
          * If enabled, `import()` types whose module cannot be resolved (e.g. `import('optional-module').Type`)
          * are kept as is in the output and a warning is printed.
+         * Namespace imports and exports of such modules (e.g. `import * as ns from 'optional-module'`)
+         * are allowed as well and added to the output if they are used,
+         * but generation fails if they are mixed with other imports or exports of unresolved modules
+         * (e.g. `import Default, { Named } from 'optional-module'`)
+         * or if a used namespace has a relative module path (e.g. `import * as ns from './optional-module'`) in inlined files.
          * Useful for libraries that intentionally check for optional modules in their typings.
          * By default generation fails in such case.
          * Optional. Default value is `false`.

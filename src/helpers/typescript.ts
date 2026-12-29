@@ -55,12 +55,138 @@ export function getNodeName(node: ts.Node): NodeName | undefined {
 
 export function getActualSymbol(symbol: ts.Symbol, typeChecker: ts.TypeChecker): ts.Symbol {
 	if (symbol.flags & ts.SymbolFlags.Alias) {
-		symbol = typeChecker.getAliasedSymbol(symbol);
+		const aliasedSymbol = typeChecker.getAliasedSymbol(symbol);
+		symbol = typeChecker.isUnknownSymbol(aliasedSymbol)
+			? findUnresolvedNamespaceSymbol(symbol, typeChecker) ?? aliasedSymbol
+			: aliasedSymbol;
 	}
 
 	symbol = typeChecker.getMergedSymbol(symbol);
 
 	return getOriginalModuleSymbol(symbol, typeChecker);
+}
+
+/**
+ * The compiler uses the same "unknown" symbol for everything that cannot be resolved so it is impossible to track its usage.
+ * For namespaces of unresolved modules (e.g. `import * as ns from 'unresolved-module'`) we can use a symbol of the namespace itself instead.
+ */
+function findUnresolvedNamespaceSymbol(symbol: ts.Symbol, typeChecker: ts.TypeChecker): ts.Symbol | null {
+	const visitedSymbols = new Set<ts.Symbol>();
+	let current: ts.Symbol | undefined = symbol;
+	while (current !== undefined && !visitedSymbols.has(current)) {
+		if (isUnresolvedNamespaceSymbol(current, typeChecker)) {
+			return current;
+		}
+
+		visitedSymbols.add(current);
+		current = current.flags & ts.SymbolFlags.Alias ? typeChecker.getImmediateAliasedSymbol(current) : undefined;
+	}
+
+	return null;
+}
+
+/**
+ * Returns whether {@link symbol} is declared by `import * as ns from 'module'` or `export * as ns from 'module'` where the module cannot be resolved.
+ */
+export function isUnresolvedNamespaceSymbol(symbol: ts.Symbol, typeChecker: ts.TypeChecker): boolean {
+	return getDeclarationsForSymbol(symbol).some((declaration: ts.Declaration) => {
+		if (ts.isNamespaceImport(declaration)) {
+			// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+			return isUnresolvedModuleSpecifier((declaration.parent.parent as ts.ImportDeclaration).moduleSpecifier, typeChecker);
+		}
+
+		return ts.isNamespaceExport(declaration) && isUnresolvedModuleSpecifier(declaration.parent.moduleSpecifier, typeChecker);
+	});
+}
+
+/**
+ * Returns whether {@link identifier} is a member of an unresolved namespace (see {@link isUnresolvedNamespaceSymbol}) that doesn't have a symbol,
+ * e.g. `Name` in `typeof ns.Name` or both `Nested` and `Name` in `[ns.Nested.Name]: string`.
+ * Note that the compiler provides symbols for members that are used as types (e.g. `ns.Name`).
+ */
+export function isUnresolvedNamespaceMember(identifier: ts.Identifier, typeChecker: ts.TypeChecker): boolean {
+	let current: ts.Node = identifier;
+	while (typeChecker.getSymbolAtLocation(current) === undefined) {
+		const parent: ts.Node = current.parent;
+		let qualifier: ts.Node;
+		if (ts.isQualifiedName(parent) && parent.right === current) {
+			qualifier = parent.left;
+		} else if (ts.isPropertyAccessExpression(parent) && parent.name === current) {
+			qualifier = parent.expression;
+		} else {
+			return false;
+		}
+
+		current = ts.isQualifiedName(qualifier) ? qualifier.right : ts.isPropertyAccessExpression(qualifier) ? qualifier.name : qualifier;
+	}
+
+	return current !== identifier && isUnresolvedNamespaceSymbol(getActualSymbol(getNodeOwnSymbol(current, typeChecker), typeChecker), typeChecker);
+}
+
+export function isUnresolvedModuleSpecifier(moduleSpecifier: ts.Expression | undefined, typeChecker: ts.TypeChecker): boolean {
+	return moduleSpecifier !== undefined && typeChecker.getSymbolAtLocation(moduleSpecifier) === undefined;
+}
+
+/**
+ * Returns whether {@link statement} declares bindings that cannot be resolved and aren't namespaces of unresolved modules (see {@link getActualSymbol}),
+ * e.g. `import Default, { Named } from 'unresolved-module'`, `import Name = unresolvedNs.Name` or `export * from 'unresolved-module'`.
+ */
+export function hasUntrackableUnresolvedBindings(statement: ts.Statement, typeChecker: ts.TypeChecker): boolean {
+	if (ts.isExportDeclaration(statement) && statement.exportClause === undefined) {
+		return isUnresolvedModuleSpecifier(statement.moduleSpecifier, typeChecker);
+	}
+
+	return getImportExportBindings(statement).some((binding: ts.NamedDeclaration) => {
+		return typeChecker.isUnknownSymbol(getActualSymbol(getNodeOwnSymbol(binding.name as ts.Node, typeChecker), typeChecker));
+	});
+}
+
+/**
+ * Returns all aliases declared in {@link statement}'s namespaces (including nested ones) via `import Q = P` or `export { P as Q }`.
+ */
+export function getNestedAliases(statement: ts.Statement): (ts.ImportEqualsDeclaration | ts.ExportSpecifier)[] {
+	if (!ts.isModuleDeclaration(statement) || statement.body === undefined) {
+		return [];
+	}
+
+	if (!ts.isModuleBlock(statement.body)) {
+		// i.e. `namespace A.B {}`
+		return getNestedAliases(statement.body as ts.NamespaceDeclaration);
+	}
+
+	return statement.body.statements.flatMap((child: ts.Statement) => {
+		if (ts.isImportEqualsDeclaration(child)) {
+			return [child];
+		}
+
+		if (ts.isExportDeclaration(child)) {
+			return child.moduleSpecifier === undefined && child.exportClause !== undefined && ts.isNamedExports(child.exportClause)
+				? Array.from(child.exportClause.elements)
+				: [];
+		}
+
+		return getNestedAliases(child);
+	});
+}
+
+function getImportExportBindings(statement: ts.Statement): readonly ts.NamedDeclaration[] {
+	if (ts.isImportEqualsDeclaration(statement)) {
+		return [statement];
+	}
+
+	if (ts.isExportDeclaration(statement)) {
+		return statement.exportClause !== undefined && ts.isNamedExports(statement.exportClause) ? statement.exportClause.elements : [];
+	}
+
+	if (!ts.isImportDeclaration(statement) || statement.importClause === undefined) {
+		return [];
+	}
+
+	const { name, namedBindings } = statement.importClause;
+	return [
+		...(name !== undefined ? [statement.importClause] : []),
+		...(namedBindings !== undefined && ts.isNamedImports(namedBindings) ? namedBindings.elements : []),
+	];
 }
 
 /**
